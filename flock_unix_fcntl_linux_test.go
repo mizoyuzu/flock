@@ -32,7 +32,7 @@ const (
 // the scenario runs in a subprocess with a deadline enforced by the parent.
 func TestBlockingOpenDoesNotBlockUnrelatedUnlock(t *testing.T) {
 	if os.Getenv(fcntlBlockingOpenTestEnv) == "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run="+fcntlBlockingOpenTestRun)
