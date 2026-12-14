@@ -10,9 +10,11 @@ package flock
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -70,17 +72,37 @@ func TestBlockingOpenDoesNotBlockUnrelatedUnlock(t *testing.T) {
 	// writer appears. fileOpts would use O_RDWR and would not block.
 	fifo := New(fifoPath)
 
-	started := make(chan struct{})
+	openEntered := make(chan struct{})
+	continueOpen := make(chan struct{})
+	originalOpen := openFcntlFile
+	var openOnce sync.Once
+	openFcntlFile = func(path string, flag int, perm fs.FileMode) (*os.File, error) {
+		if path == fifoPath {
+			openOnce.Do(func() {
+				close(openEntered)
+				<-continueOpen
+			})
+		}
+		return originalOpen(path, flag, perm)
+	}
+	defer func() {
+		openFcntlFile = originalOpen
+		select {
+		case <-continueOpen:
+		default:
+			close(continueOpen)
+		}
+	}()
+
 	fifoDone := make(chan error, 1)
 	go func() {
-		close(started)
 		fifoDone <- fifo.RLock()
 	}()
-	<-started
-
-	// Give the goroutine a chance to enter open(2). If it has not reached it
-	// yet, the unlock below still succeeds, so this can only weaken the test.
-	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-openEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("FIFO worker did not reach the open boundary")
+	}
 
 	unlocked := make(chan error, 1)
 	go func() { unlocked <- owner.Unlock() }()
@@ -93,6 +115,7 @@ func TestBlockingOpenDoesNotBlockUnrelatedUnlock(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("unrelated unlock blocked behind a named-FIFO open")
 	}
+	close(continueOpen)
 
 	writer, err := os.OpenFile(fifoPath, os.O_WRONLY, 0)
 	if err != nil {

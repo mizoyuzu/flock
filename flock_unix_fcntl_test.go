@@ -109,18 +109,120 @@ func TestExclusiveCreatePreservesOpenError(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = owner.Unlock() }()
+	defer func() {
+		info, err := os.Stat(path)
+		if err != nil {
+			return
+		}
+		identity, err := inodeKeyFromFileInfo(info)
+		if err != nil {
+			return
+		}
+		mu.Lock()
+		l := locks[identity]
+		l.deferredClose = nil
+		locks[identity] = l
+		mu.Unlock()
+	}()
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := inodeKeyFromFileInfo(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	l := locks[identity]
+	l.deferredClose = make([]*os.File, maxDeferredClosesPerInode)
+	locks[identity] = l
+	mu.Unlock()
 
 	if locked, err := probe.TryLock(); locked || !errors.Is(err, fs.ErrExist) {
-		t.Fatalf("TryLock with local owner = locked %t, err %v; want fs.ErrExist", locked, err)
+		t.Fatalf("TryLock at descriptor limit = locked %t, err %v; want fs.ErrExist", locked, err)
 	}
 	if err := probe.Lock(); !errors.Is(err, fs.ErrExist) {
-		t.Fatalf("Lock with local owner = %v; want fs.ErrExist", err)
+		t.Fatalf("Lock at descriptor limit = %v; want fs.ErrExist", err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	if locked, err := probe.TryLockContext(ctx, time.Millisecond); locked || !errors.Is(err, fs.ErrExist) {
-		t.Fatalf("TryLockContext with local owner = locked %t, err %v; want fs.ErrExist", locked, err)
+		t.Fatalf("TryLockContext at descriptor limit = locked %t, err %v; want fs.ErrExist", locked, err)
+	}
+}
+
+func TestNoFollowRejectsSymlinkBeforeLocalContention(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	link := filepath.Join(dir, "link")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+
+	owner := New(target, fileOpts()...)
+	if err := owner.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = owner.Unlock() }()
+
+	probe := New(link, SetFlag(os.O_RDWR|unix.O_NOFOLLOW))
+	if locked, err := probe.TryLock(); locked || !errors.Is(err, unix.ELOOP) {
+		t.Fatalf("no-follow TryLock = locked %t, err %v; want ELOOP", locked, err)
+	}
+	if err := probe.Lock(); !errors.Is(err, unix.ELOOP) {
+		t.Fatalf("no-follow Lock = %v; want ELOOP", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if locked, err := probe.TryLockContext(ctx, time.Millisecond); locked || !errors.Is(err, unix.ELOOP) {
+		t.Fatalf("no-follow TryLockContext = locked %t, err %v; want ELOOP", locked, err)
+	}
+}
+
+func TestTruncatingOpenDoesNotModifyReplacement(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "lock")
+	replacementPath := filepath.Join(dir, "replacement")
+	if err := os.WriteFile(path, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(replacementPath, []byte("replacement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	originalOpen := openFcntlFile
+	swapped := false
+	var swapErr error
+	openFcntlFile = func(name string, flag int, perm fs.FileMode) (*os.File, error) {
+		if name == path && !swapped {
+			swapped = true
+			swapErr = os.Rename(replacementPath, path)
+		}
+		return originalOpen(name, flag, perm)
+	}
+	probe := New(path, SetFlag(os.O_CREATE|os.O_RDWR|os.O_TRUNC))
+	lockErr := probe.Lock()
+	openFcntlFile = originalOpen
+	if swapErr != nil {
+		t.Fatal(swapErr)
+	}
+	if lockErr == nil {
+		_ = probe.Unlock()
+		t.Fatal("lock unexpectedly accepted a replacement inode")
+	}
+
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "replacement" {
+		t.Fatalf("replacement contents = %q, want untouched replacement", content)
 	}
 }
 
@@ -620,6 +722,63 @@ func TestQueuedFcntlWaiterAcquiresAfterOldOwnerDescriptorCloses(t *testing.T) {
 	}
 }
 
+func TestFailedPendingLockClosesDeferredDescriptorsBeforeWake(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lock")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := inodeKeyFromFileInfo(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deferred, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pending, next := New(path), New(path)
+	ready := make(chan struct{})
+	mu.Lock()
+	locks[identity] = inodeLock{
+		pending:       pending,
+		queue:         []queuedLock{{owner: next, ready: ready}},
+		deferredClose: []*os.File{deferred},
+	}
+	inodes[pending] = identity
+	inodes[next] = identity
+	mu.Unlock()
+	defer func() {
+		mu.Lock()
+		delete(inodes, pending)
+		delete(inodes, next)
+		delete(locks, identity)
+		releaseOpenDescriptorLocked(pending)
+		releaseOpenDescriptorLocked(next)
+		mu.Unlock()
+	}()
+
+	pending.finishPendingLock(identity, false)
+
+	if _, err := deferred.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("deferred descriptor at waiter wake = %v; want os.ErrClosed", err)
+	}
+	select {
+	case <-ready:
+	default:
+		t.Fatal("next waiter was not woken")
+	}
+	mu.Lock()
+	gotPending := locks[identity].pending
+	mu.Unlock()
+	if gotPending != next {
+		t.Fatalf("pending waiter = %p, want %p", gotPending, next)
+	}
+}
+
 const fcntlPersistentEDEADLKPathEnv = "GOFRS_FLOCK_TEST_PERSISTENT_EDEADLK_PATH"
 
 func TestPersistentFcntlEDEADLKIsBounded(t *testing.T) {
@@ -700,8 +859,12 @@ func TestQueuedTruncatingLockDoesNotTouchReplacement(t *testing.T) {
 		mu.Lock()
 		identity := inodes[owner]
 		queued := len(locks[identity].queue) == 1
+		retained := retainedDescriptorCountLocked(identity)
 		mu.Unlock()
 		if queued {
+			if retained == 0 {
+				t.Fatal("queued truncating descriptor was not charged to the retention limit")
+			}
 			break
 		}
 		if time.Now().After(deadline) {
@@ -789,13 +952,58 @@ func TestDeferredCloseLimitStopsNewOpens(t *testing.T) {
 	mu.Unlock()
 }
 
-func TestTruncatingLockWithReadOnlyFlagTruncates(t *testing.T) {
+func TestDeferredCloseLimitReservesConcurrentOpens(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lock")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	owner := New(path, fileOpts()...)
+	if err := owner.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = owner.Unlock() }()
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := inodeKeyFromFileInfo(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	deferred := make([]*os.File, maxDeferredClosesPerInode-1)
+	mu.Lock()
+	l := locks[identity]
+	l.deferredClose = deferred
+	locks[identity] = l
+	mu.Unlock()
+	defer func() {
+		mu.Lock()
+		l := locks[identity]
+		l.deferredClose = nil
+		locks[identity] = l
+		mu.Unlock()
+	}()
+
+	first, second := New(path), New(path)
+	if err := reserveOpenDescriptor(first, identity, true); err != nil {
+		t.Fatalf("first reservation: %v", err)
+	}
+	if err := reserveOpenDescriptor(second, identity, true); !errors.Is(err, errDeferredCloseLimit) {
+		t.Fatalf("second reservation = %v; want %v", err, errDeferredCloseLimit)
+	}
+	releaseOpenDescriptor(first)
+}
+
+func TestTruncatingLockWithReadWriteFlagTruncates(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "lock")
 	if err := os.WriteFile(path, []byte("content"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	lock := New(path, SetFlag(os.O_CREATE|os.O_RDONLY|os.O_TRUNC))
+	lock := New(path, SetFlag(os.O_CREATE|os.O_RDWR|os.O_TRUNC))
 	if err := lock.RLock(); err != nil {
 		t.Fatalf("truncating read lock: %v", err)
 	}
