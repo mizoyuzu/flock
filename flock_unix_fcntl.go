@@ -69,8 +69,13 @@ type inodeLock struct {
 	pending *Flock
 	queue   []queuedLock
 	// deferredClose holds descriptors that cannot be closed yet because doing
-	// so would release another local owner's fcntl record lock.
+	// so would release another local owner's fcntl record lock. It is bounded
+	// by maxDeferredClosesPerInode.
 	deferredClose []*os.File
+	// overflowClose holds verified descriptors beyond the per-inode limit.
+	// They remain attributed to this inode and are counted by the global
+	// limit, but they are drained only when this inode is safe to close.
+	overflowClose []*os.File
 }
 
 type queuedLock struct {
@@ -229,8 +234,15 @@ func (f *Flock) doLock(cmd cmdType, lt lockType, blocking bool) (bool, error) {
 		return false, nil
 
 	default:
-		// Another local instance is using the inode. Wait for it to hand the
-		// inode over before opening a descriptor or calling the kernel.
+		// Reserve capacity for the descriptor this request will open when it
+		// reaches the head of the queue. Later waiters must not consume the
+		// slot that the head needs for its handoff open, or a descriptorless
+		// head would fail after the owner unlocks.
+		if err := reserveOpenDescriptorLocked(f, identity, true); err != nil {
+			mu.Unlock()
+			return false, &fs.PathError{Op: lt.String(), Path: f.Path(), Err: err}
+		}
+
 		wait := make(chan struct{})
 		l.queue = append(l.queue, queuedLock{owner: f, ready: wait})
 		inodes[f] = identity
@@ -268,9 +280,21 @@ func (f *Flock) resolveIdentity() (inodeKey, error) {
 		return inodeKeyFromFileInfo(info)
 	}
 
-	// O_EXCL must reach open(2) first so the kernel reports EEXIST even when
-	// local descriptor retention is at its limit.
+	// O_EXCL must reach open(2) so the kernel reports EEXIST. Reserve capacity
+	// before an exclusive create, but do not reserve or pre-check an existing
+	// entry: open(2) remains the authority for EEXIST and other path errors.
 	if f.flag&os.O_CREATE != 0 && f.flag&os.O_EXCL != 0 {
+		if _, lstatErr := os.Lstat(f.Path()); errors.Is(lstatErr, os.ErrNotExist) {
+			if err := reserveOpenDescriptor(f, inodeKey{}, false); err != nil {
+				return inodeKey{}, &fs.PathError{Op: "open", Path: f.Path(), Err: err}
+			}
+			if err := f.setFhWithFlag(f.flag); err != nil {
+				releaseOpenDescriptor(f)
+				return inodeKey{}, err
+			}
+			return f.finishOpenResolve(inodeKey{}, false, false, true)
+		}
+
 		if err := f.setFhWithFlag(f.flag); err != nil {
 			return inodeKey{}, err
 		}
@@ -284,24 +308,52 @@ func (f *Flock) resolveIdentity() (inodeKey, error) {
 			return inodeKey{}, err
 		}
 
-		needsOpen := f.flag&os.O_TRUNC != 0 || f.flag&unix.O_NOFOLLOW != 0
-		if !needsOpen {
+		// O_NOFOLLOW must reject a symlink even when the target inode has
+		// exhausted its retention budget. Check the final component without
+		// following it before charging the target's budget.
+		if f.flag&unix.O_NOFOLLOW != 0 {
+			linfo, lstatErr := os.Lstat(f.Path())
+			if lstatErr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+				// Let open(2) return ELOOP without taking a reservation.
+				if err := f.setFhWithFlag(f.flag); err != nil {
+					return inodeKey{}, err
+				}
+				return f.finishOpenResolve(inodeKey{}, false, false, false)
+			}
+			if lstatErr != nil && !errors.Is(lstatErr, os.ErrNotExist) {
+				// Let open(2) report the path error without charging an inode.
+				if err := f.setFhWithFlag(f.flag); err != nil {
+					return inodeKey{}, err
+				}
+				return f.finishOpenResolve(inodeKey{}, false, false, false)
+			}
+		}
+
+		// O_NOFOLLOW alone does not require a descriptor before the local
+		// contention decision; the eventual open still carries O_NOFOLLOW.
+		truncateRegular := f.flag&os.O_TRUNC != 0
+		if !truncateRegular {
 			return identity, nil
 		}
 
-		openFlag := f.flag
-		truncateRegular := f.flag&os.O_TRUNC != 0 && info.Mode().IsRegular()
-		if truncateRegular {
-			// Opening an existing regular file with O_TRUNC would modify a
-			// replacement before its identity could be checked.
-			openFlag &^= os.O_TRUNC
-		}
-
-		return f.openAndResolve(identity, true, openFlag, truncateRegular)
+		// Open without O_TRUNC, then truncate only after the descriptor is
+		// verified. A replacement must not be truncated before that check.
+		return f.openAndResolve(identity, true, f.flag&^os.O_TRUNC, true)
 	}
 
 	if !errors.Is(statErr, os.ErrNotExist) && f.flag&unix.O_NOFOLLOW == 0 {
 		return inodeKey{}, statErr
+	}
+
+	if errors.Is(statErr, os.ErrNotExist) && f.flag&unix.O_NOFOLLOW != 0 {
+		// A dangling symlink returns ENOENT from Stat but must still be
+		// rejected by O_NOFOLLOW before local contention is considered.
+		if linfo, lstatErr := os.Lstat(f.Path()); lstatErr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+			if err := f.setFhWithFlag(f.flag); err != nil {
+				return inodeKey{}, err
+			}
+			return f.finishOpenResolve(inodeKey{}, false, false, false)
+		}
 	}
 
 	// If the file is missing, creation must happen now so the lock is attached
@@ -357,23 +409,32 @@ func (f *Flock) finishOpenResolve(identity inodeKey, identityKnown, truncateRegu
 		}
 	}
 
-	if truncateRegular {
-		if err := f.fh.Truncate(0); err != nil {
+	if truncateRegular && info.Mode().IsRegular() {
+		var truncateErr error
+		if f.flag&(os.O_WRONLY|os.O_RDWR) != 0 {
+			truncateErr = f.fh.Truncate(0)
+		} else {
+			// A read-only descriptor cannot truncate on Linux. Preserve the
+			// caller's read-only lock semantics by truncating through a
+			// separately verified writable descriptor.
+			truncateErr = f.truncateReadOnlyRegular(openedIdentity)
+		}
+		if truncateErr != nil {
 			mu.Lock()
 			discardOrDeferFhLocked(f, openedIdentity)
 			mu.Unlock()
-			return inodeKey{}, err
+			return inodeKey{}, truncateErr
 		}
 	}
 
 	mu.Lock()
 	if !reserved {
-		// A successful O_EXCL open created a new path. It bypasses the
-		// pre-open limit so the kernel can report EEXIST, then joins normal
+		// A successful open that skipped reservation (for example because a
+		// symlink was replaced between the check and open) joins normal
 		// accounting once its identity is known.
 		if err := reserveOpenDescriptorLocked(f, openedIdentity, true); err != nil {
 			if hasLocalUseLocked(openedIdentity) {
-				deferUnknownFhLocked(f)
+				discardOrDeferFhLocked(f, openedIdentity)
 				mu.Unlock()
 				return openedIdentity, nil
 			}
@@ -383,13 +444,81 @@ func (f *Flock) finishOpenResolve(identity inodeKey, identityKnown, truncateRegu
 		}
 	} else if !updateOpenReservationLocked(f, openedIdentity) {
 		// The pathname raced to an inode whose per-inode retention budget is
-		// already full. Keep the descriptor in the bounded unknown pool rather
-		// than exceeding that inode's limit or closing another owner's lock.
-		deferUnknownFhLocked(f)
+		// already full. Keep the verified descriptor charged to the global
+		// limit under its actual identity rather than in the unknown pool.
+		discardOrDeferFhLocked(f, openedIdentity)
 	}
 	mu.Unlock()
 
 	return openedIdentity, nil
+}
+
+// truncateReadOnlyRegular truncates identity through a separately verified
+// writable descriptor, preserving the caller's read-only descriptor for the
+// actual lock operation.
+func (f *Flock) truncateReadOnlyRegular(identity inodeKey) error {
+	flag := os.O_WRONLY
+	if f.flag&unix.O_NOFOLLOW != 0 {
+		flag |= unix.O_NOFOLLOW
+	}
+
+	tfh, err := openFcntlFile(f.Path(), flag, f.perm)
+	if err != nil {
+		return err
+	}
+
+	info, err := tfh.Stat()
+	if err != nil {
+		closeOrDeferOpenFile(tfh, identity)
+		return err
+	}
+
+	openedIdentity, err := inodeKeyFromFileInfo(info)
+	if err != nil {
+		closeOrDeferOpenFile(tfh, identity)
+		return err
+	}
+	if openedIdentity != identity {
+		closeOrDeferOpenFile(tfh, openedIdentity)
+		return &fs.PathError{
+			Op:   "open",
+			Path: f.Path(),
+			Err:  errors.New("inode for file changed while truncating lock"),
+		}
+	}
+
+	if err := tfh.Truncate(0); err != nil {
+		closeOrDeferOpenFile(tfh, identity)
+		return err
+	}
+
+	closeOrDeferOpenFile(tfh, identity)
+
+	return nil
+}
+
+// closeOrDeferOpenFile closes fh unless closing it could release a local
+// owner's fcntl record lock for identity.
+func closeOrDeferOpenFile(fh *os.File, identity inodeKey) {
+	if fh == nil {
+		return
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	l := locks[identity]
+	if l.owner != nil || l.pending != nil || len(l.queue) > 0 {
+		if retainedDescriptorCountLocked(identity) >= maxDeferredClosesPerInode {
+			l.overflowClose = append(l.overflowClose, fh)
+		} else {
+			l.deferredClose = append(l.deferredClose, fh)
+		}
+		locks[identity] = l
+		return
+	}
+
+	_ = fh.Close()
 }
 
 // setFhWithFlag opens a descriptor through the fcntl backend's testable open
@@ -540,7 +669,7 @@ func retainedDescriptorCountLocked(identity inodeKey) int {
 func retainedDescriptorTotalLocked() int {
 	count := len(unknownDeferred) + len(openReservations)
 	for _, l := range locks {
-		count += len(l.deferredClose)
+		count += len(l.deferredClose) + len(l.overflowClose)
 	}
 	return count
 }
@@ -643,11 +772,13 @@ func discardOrDeferFhLocked(f *Flock, identity inodeKey) {
 
 	if l.owner != nil || l.pending != nil || len(l.queue) > 0 {
 		if retainedDescriptorCountLocked(identity) >= maxDeferredClosesPerInode {
-			unknownDeferred = append(unknownDeferred, f.fh)
-			f.fh = nil
-			return
+			// Keep the verified identity instead of putting the descriptor in
+			// the unknown pool. This inode's overflow list is drained as soon
+			// as the inode has no local users.
+			l.overflowClose = append(l.overflowClose, f.fh)
+		} else {
+			l.deferredClose = append(l.deferredClose, f.fh)
 		}
-		l.deferredClose = append(l.deferredClose, f.fh)
 		locks[identity] = l
 		f.fh = nil
 		return
@@ -664,6 +795,29 @@ func closeDeferredFhLocked(l *inodeLock) {
 		_ = fh.Close()
 	}
 	l.deferredClose = nil
+}
+
+// closeInodeDeferredLocked releases descriptors retained for identity after
+// its kernel lock has been released. l is the caller's current view of
+// locks[identity] and must have no owner that could still rely on the
+// descriptors. The updated view is returned and stored in the lock map when
+// the inode still has local users.
+// The caller holds mu.
+func closeInodeDeferredLocked(identity inodeKey, l inodeLock) inodeLock {
+	closeDeferredFhLocked(&l)
+	for _, fh := range l.overflowClose {
+		_ = fh.Close()
+	}
+	l.overflowClose = nil
+
+	if l.owner == nil && l.pending == nil && len(l.queue) == 0 {
+		delete(locks, identity)
+		closeUnknownDeferredFhLocked()
+		return l
+	}
+
+	locks[identity] = l
+	return l
 }
 
 // setKernelLock acquires or converts the kernel lock for an existing owner.
@@ -748,7 +902,7 @@ func (f *Flock) finishPendingLock(identity inodeKey, acquired bool) {
 		// The failed pending attempt owns no kernel lock. Drain descriptors
 		// retained by failed probes before allowing the next waiter to open or
 		// acquire the inode.
-		closeDeferredFhLocked(&l)
+		l = closeInodeDeferredLocked(identity, l)
 		next := l.queue[0]
 		l.queue = l.queue[1:]
 		l.pending = next.owner
@@ -760,9 +914,7 @@ func (f *Flock) finishPendingLock(identity inodeKey, acquired bool) {
 	}
 
 	if l.owner == nil {
-		closeDeferredFhLocked(&l)
-		delete(locks, identity)
-		closeUnknownDeferredFhLocked()
+		closeInodeDeferredLocked(identity, l)
 	} else {
 		locks[identity] = l
 	}
@@ -895,10 +1047,10 @@ func (f *Flock) doUnlock() (err error) {
 		return nil
 	}
 
-	closeDeferredFhLocked(&l)
-
 	l.owner = nil
 	delete(inodes, f)
+
+	l = closeInodeDeferredLocked(identity, l)
 
 	if len(l.queue) > 0 {
 		next := l.queue[0]
@@ -911,10 +1063,7 @@ func (f *Flock) doUnlock() (err error) {
 		return nil
 	}
 
-	if l.pending == nil {
-		delete(locks, identity)
-		closeUnknownDeferredFhLocked()
-	} else {
+	if l.pending != nil {
 		locks[identity] = l
 	}
 

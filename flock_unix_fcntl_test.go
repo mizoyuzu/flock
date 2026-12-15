@@ -1087,3 +1087,296 @@ func TestUnknownDescriptorIsDeferredUntilNoLocalLock(t *testing.T) {
 		t.Fatalf("unknown deferred descriptors after last local unlock = %d; want 0", remaining)
 	}
 }
+
+func TestExclusiveCreateRespectsDescriptorLimit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lock")
+
+	fillers := make([]*Flock, 0, maxDeferredDescriptorsTotal)
+	mu.Lock()
+	for i := 0; i < maxDeferredDescriptorsTotal; i++ {
+		f := &Flock{}
+		openReservations[f] = inodeKey{device: 1, inode: uint64(i + 1)}
+		fillers = append(fillers, f)
+	}
+	mu.Unlock()
+	defer func() {
+		mu.Lock()
+		for _, f := range fillers {
+			delete(openReservations, f)
+		}
+		mu.Unlock()
+	}()
+
+	probe := New(path, SetFlag(os.O_CREATE|os.O_EXCL|os.O_RDWR))
+	if locked, err := probe.TryLock(); locked || !errors.Is(err, errDeferredCloseLimit) {
+		t.Fatalf("exclusive create at descriptor limit = locked %t, err %v; want %v", locked, err, errDeferredCloseLimit)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("exclusive create at descriptor limit stat = %v; want os.ErrNotExist", err)
+	}
+}
+
+func TestNoFollowRetriesDoNotRetainDescriptors(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lock")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	owner := New(path, fileOpts()...)
+	if err := owner.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = owner.Unlock() }()
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := inodeKeyFromFileInfo(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	probe := New(path, SetFlag(os.O_RDWR|unix.O_NOFOLLOW))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if locked, err := probe.TryLockContext(ctx, time.Millisecond); locked || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("no-follow TryLockContext = locked %t, err %v; want context.DeadlineExceeded", locked, err)
+	}
+
+	mu.Lock()
+	retained := retainedDescriptorCountLocked(identity)
+	mu.Unlock()
+	if retained != 0 {
+		t.Fatalf("no-follow retries retained %d descriptors; want 0", retained)
+	}
+}
+
+func TestNoFollowRejectsSymlinkAtDescriptorLimit(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	link := filepath.Join(dir, "link")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+
+	owner := New(target, fileOpts()...)
+	if err := owner.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = owner.Unlock() }()
+
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := inodeKeyFromFileInfo(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fillers := make([]*os.File, 0, maxDeferredClosesPerInode)
+	for i := 0; i < maxDeferredClosesPerInode; i++ {
+		fh, err := os.Open(os.DevNull)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fillers = append(fillers, fh)
+	}
+	mu.Lock()
+	l := locks[identity]
+	l.deferredClose = append(l.deferredClose, fillers...)
+	locks[identity] = l
+	mu.Unlock()
+	defer func() {
+		mu.Lock()
+		l := locks[identity]
+		l.deferredClose = nil
+		locks[identity] = l
+		mu.Unlock()
+		for _, fh := range fillers {
+			_ = fh.Close()
+		}
+	}()
+
+	probe := New(link, SetFlag(os.O_RDWR|unix.O_NOFOLLOW))
+	if locked, err := probe.TryLock(); locked || !errors.Is(err, unix.ELOOP) {
+		t.Fatalf("no-follow TryLock at descriptor limit = locked %t, err %v; want ELOOP", locked, err)
+	}
+}
+
+func TestQueuedFcntlWaitersDoNotBlockQueueHead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lock")
+	if err := os.WriteFile(path, []byte("content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	owner := New(path, fileOpts()...)
+	if err := owner.Lock(); err != nil {
+		t.Fatal(err)
+	}
+
+	head := New(path, fileOpts()...)
+	headDone := make(chan error, 1)
+	go func() {
+		if err := head.Lock(); err != nil {
+			headDone <- err
+			return
+		}
+		headDone <- head.Unlock()
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mu.Lock()
+		identity := inodes[owner]
+		queued := len(locks[identity].queue) == 1
+		mu.Unlock()
+		if queued {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = owner.Unlock()
+			t.Fatal("head waiter did not enter the queue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	const laterWaiters = maxDeferredClosesPerInode
+	laterErrs := make(chan error, laterWaiters)
+	for i := 0; i < laterWaiters; i++ {
+		waiter := New(path, SetFlag(os.O_CREATE|os.O_RDWR|os.O_TRUNC))
+		go func() {
+			if err := waiter.Lock(); err != nil {
+				laterErrs <- err
+				return
+			}
+			laterErrs <- waiter.Unlock()
+		}()
+	}
+
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		mu.Lock()
+		identity := inodes[owner]
+		queued := len(locks[identity].queue)
+		mu.Unlock()
+		if queued >= 1+laterWaiters-1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = owner.Unlock()
+			t.Fatalf("later waiters queued = %d; want %d", queued, laterWaiters)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	if err := owner.Unlock(); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case err := <-headDone:
+		if err != nil {
+			t.Fatalf("head waiter: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("head waiter did not acquire the lock after the owner released it")
+	}
+
+	for i := 0; i < laterWaiters; i++ {
+		select {
+		case err := <-laterErrs:
+			if err != nil && !errors.Is(err, errDeferredCloseLimit) {
+				t.Fatalf("later waiter: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("later waiter did not complete")
+		}
+	}
+}
+
+func TestMismatchedDescriptorOverflowStaysWithActualInode(t *testing.T) {
+	dir := t.TempDir()
+	actualPath := filepath.Join(dir, "actual")
+	expectedPath := filepath.Join(dir, "expected")
+	for _, path := range []string{actualPath, expectedPath} {
+		if err := os.WriteFile(path, []byte("data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	owner := New(actualPath, fileOpts()...)
+	if err := owner.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = owner.Unlock() }()
+
+	actualInfo, err := os.Stat(actualPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actualIdentity, err := inodeKeyFromFileInfo(actualInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedInfo, err := os.Stat(expectedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedIdentity, err := inodeKeyFromFileInfo(expectedInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fillers := make([]*os.File, 0, maxDeferredClosesPerInode)
+	for i := 0; i < maxDeferredClosesPerInode; i++ {
+		fh, err := os.Open(os.DevNull)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fillers = append(fillers, fh)
+	}
+	mu.Lock()
+	l := locks[actualIdentity]
+	l.deferredClose = append(l.deferredClose, fillers...)
+	locks[actualIdentity] = l
+	mu.Unlock()
+	defer func() {
+		mu.Lock()
+		delete(locks, actualIdentity)
+		mu.Unlock()
+		for _, fh := range fillers {
+			_ = fh.Close()
+		}
+	}()
+
+	descriptor, err := os.OpenFile(actualPath, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	probe := New(expectedPath, fileOpts()...)
+	probe.fh = descriptor
+	if err := probe.openAndVerify(expectedIdentity); err == nil {
+		t.Fatal("mismatched descriptor unexpectedly passed identity verification")
+	}
+
+	mu.Lock()
+	overflow := len(locks[actualIdentity].overflowClose)
+	unknown := len(unknownDeferred)
+	mu.Unlock()
+	if overflow != 1 || unknown != 0 {
+		t.Fatalf("overflow=%d unknown=%d; want overflow=1 unknown=0", overflow, unknown)
+	}
+
+	if err := owner.Unlock(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := descriptor.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("overflow descriptor after inode unlock: %v; want os.ErrClosed", err)
+	}
+}

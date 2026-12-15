@@ -150,3 +150,72 @@ func TestTruncatingNonRegularFile(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestTruncatingSymlinkReplacementDoesNotModifyReplacement(t *testing.T) {
+	if _, err := os.Stat(os.DevNull); err != nil {
+		t.Skipf("%s unavailable: %v", os.DevNull, err)
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "lock")
+	replacementPath := filepath.Join(dir, "replacement")
+	if err := os.Symlink(os.DevNull, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(replacementPath, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	originalOpen := openFcntlFile
+	swapped := false
+	var swapErr error
+	openFcntlFile = func(name string, flag int, perm fs.FileMode) (*os.File, error) {
+		if name == path && !swapped {
+			swapped = true
+			swapErr = os.Rename(replacementPath, path)
+		}
+		return originalOpen(name, flag, perm)
+	}
+	probe := New(path, SetFlag(os.O_RDWR|os.O_TRUNC))
+	lockErr := probe.Lock()
+	openFcntlFile = originalOpen
+	if swapErr != nil {
+		t.Fatal(swapErr)
+	}
+	if lockErr == nil {
+		_ = probe.Unlock()
+		t.Fatal("lock unexpectedly accepted a replacement inode")
+	}
+
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "keep" {
+		t.Fatalf("replacement contents = %q, want untouched replacement", content)
+	}
+}
+
+func TestReadOnlyTruncatingRLockTruncates(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lock")
+	if err := os.WriteFile(path, []byte("content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	lock := New(path, SetFlag(os.O_RDONLY|os.O_TRUNC))
+	if err := lock.RLock(); err != nil {
+		t.Fatalf("read-only truncating read lock: %v", err)
+	}
+	defer func() { _ = lock.Unlock() }()
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != 0 {
+		t.Fatalf("lock file size = %d after read-only truncating open; want 0", info.Size())
+	}
+	if !lock.RLocked() {
+		t.Fatal("read-only truncating lock did not report RLocked")
+	}
+}
