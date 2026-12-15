@@ -21,22 +21,17 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const (
-	fcntlBlockingOpenTestEnv = "GOFRS_FLOCK_TEST_BLOCKING_OPEN"
-	fcntlBlockingOpenTestRun = "^TestBlockingOpenDoesNotBlockUnrelatedUnlock$"
-)
-
 // TestBlockingOpenDoesNotBlockUnrelatedUnlock ensures a potentially blocking
 // open (here a read-only open of a named FIFO) does not hold the process-wide
 // fcntl mutex. The regression path blocks an unrelated Unlock indefinitely, so
 // the scenario runs in a subprocess with a deadline enforced by the parent.
 func TestBlockingOpenDoesNotBlockUnrelatedUnlock(t *testing.T) {
-	if os.Getenv(fcntlBlockingOpenTestEnv) == "" {
+	if fcntlHelperArgs() == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run="+fcntlBlockingOpenTestRun)
-		cmd.Env = append(os.Environ(), fcntlBlockingOpenTestEnv+"=1")
+		//nolint:gosec // The test binary re-executes itself with fixed arguments.
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestBlockingOpenDoesNotBlockUnrelatedUnlock$", "--", fcntlHelperArg)
 
 		output, err := cmd.CombinedOutput()
 		if err != nil {
@@ -74,19 +69,23 @@ func TestBlockingOpenDoesNotBlockUnrelatedUnlock(t *testing.T) {
 
 	openEntered := make(chan struct{})
 	continueOpen := make(chan struct{})
-	originalOpen := openFcntlFile
+	originalOpen := openFile
+
 	var openOnce sync.Once
-	openFcntlFile = func(path string, flag int, perm fs.FileMode) (*os.File, error) {
+
+	openFile = func(path string, flag int, perm fs.FileMode) (*os.File, error) {
 		if path == fifoPath {
 			openOnce.Do(func() {
 				close(openEntered)
 				<-continueOpen
 			})
 		}
+
 		return originalOpen(path, flag, perm)
 	}
 	defer func() {
-		openFcntlFile = originalOpen
+		openFile = originalOpen
+
 		select {
 		case <-continueOpen:
 		default:
@@ -98,6 +97,7 @@ func TestBlockingOpenDoesNotBlockUnrelatedUnlock(t *testing.T) {
 	go func() {
 		fifoDone <- fifo.RLock()
 	}()
+
 	select {
 	case <-openEntered:
 	case <-time.After(5 * time.Second):
@@ -115,6 +115,7 @@ func TestBlockingOpenDoesNotBlockUnrelatedUnlock(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("unrelated unlock blocked behind a named-FIFO open")
 	}
+
 	close(continueOpen)
 
 	writer, err := os.OpenFile(fifoPath, os.O_WRONLY, 0)
@@ -146,6 +147,7 @@ func TestTruncatingNonRegularFile(t *testing.T) {
 	if err := lock.RLock(); err != nil {
 		t.Fatalf("truncating read lock on %s: %v", os.DevNull, err)
 	}
+
 	if err := lock.Unlock(); err != nil {
 		t.Fatal(err)
 	}
@@ -159,31 +161,39 @@ func TestTruncatingSymlinkReplacementDoesNotModifyReplacement(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "lock")
 	replacementPath := filepath.Join(dir, "replacement")
+
 	if err := os.Symlink(os.DevNull, path); err != nil {
 		t.Fatal(err)
 	}
+
 	if err := os.WriteFile(replacementPath, []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	originalOpen := openFcntlFile
+	originalOpen := openFile
 	swapped := false
+
 	var swapErr error
-	openFcntlFile = func(name string, flag int, perm fs.FileMode) (*os.File, error) {
+
+	openFile = func(name string, flag int, perm fs.FileMode) (*os.File, error) {
 		if name == path && !swapped {
 			swapped = true
 			swapErr = os.Rename(replacementPath, path)
 		}
+
 		return originalOpen(name, flag, perm)
 	}
 	probe := New(path, SetFlag(os.O_RDWR|os.O_TRUNC))
 	lockErr := probe.Lock()
-	openFcntlFile = originalOpen
+	openFile = originalOpen
+
 	if swapErr != nil {
 		t.Fatal(swapErr)
 	}
+
 	if lockErr == nil {
 		_ = probe.Unlock()
+
 		t.Fatal("lock unexpectedly accepted a replacement inode")
 	}
 
@@ -191,6 +201,7 @@ func TestTruncatingSymlinkReplacementDoesNotModifyReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	if string(content) != "keep" {
 		t.Fatalf("replacement contents = %q, want untouched replacement", content)
 	}
@@ -212,9 +223,11 @@ func TestReadOnlyTruncatingRLockTruncates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	if info.Size() != 0 {
 		t.Fatalf("lock file size = %d after read-only truncating open; want 0", info.Size())
 	}
+
 	if !lock.RLocked() {
 		t.Fatal("read-only truncating lock did not report RLocked")
 	}

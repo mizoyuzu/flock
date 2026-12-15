@@ -10,6 +10,7 @@ package flock
 import (
 	"context"
 	"errors"
+	"flag"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -22,6 +23,21 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const fcntlHelperArg = "fcntl-helper"
+
+// fcntlHelperArgs returns the arguments after "--" when this test binary was
+// re-executed as a helper process. An explicit command-line marker is used
+// instead of an environment variable so helper mode cannot be enabled by
+// accident.
+func fcntlHelperArgs() []string {
+	args := flag.Args()
+	if len(args) == 0 || args[0] != fcntlHelperArg {
+		return nil
+	}
+
+	return args[1:]
+}
+
 func TestInodeKeyIncludesDevice(t *testing.T) {
 	first := inodeKey{device: 1, inode: 42}
 	second := inodeKey{device: 2, inode: 42}
@@ -29,6 +45,7 @@ func TestInodeKeyIncludesDevice(t *testing.T) {
 	if first == second {
 		t.Fatal("equal inode values on different devices shared a lock identity")
 	}
+
 	if first != (inodeKey{device: 1, inode: 42}) {
 		t.Fatal("identical device/inode pairs did not share a lock identity")
 	}
@@ -51,7 +68,8 @@ func TestInodeKeyFromFileInfoUsesDeviceAndInode(t *testing.T) {
 	}
 
 	stat := info.Sys().(*syscall.Stat_t)
-	want := inodeKey{device: uint64(stat.Dev), inode: uint64(stat.Ino)}
+
+	want := inodeKey{device: stat.Dev, inode: stat.Ino}
 	if got != want {
 		t.Fatalf("inode key = %+v, want device+inode %+v", got, want)
 	}
@@ -67,6 +85,7 @@ func TestInodeKeyStableForSameFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	secondInfo, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
@@ -76,6 +95,7 @@ func TestInodeKeyStableForSameFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	second, err := inodeKeyFromFileInfo(secondInfo)
 	if err != nil {
 		t.Fatal(err)
@@ -114,10 +134,12 @@ func TestExclusiveCreatePreservesOpenError(t *testing.T) {
 		if err != nil {
 			return
 		}
+
 		identity, err := inodeKeyFromFileInfo(info)
 		if err != nil {
 			return
 		}
+
 		mu.Lock()
 		l := locks[identity]
 		l.deferredClose = nil
@@ -129,10 +151,12 @@ func TestExclusiveCreatePreservesOpenError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	identity, err := inodeKeyFromFileInfo(info)
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	mu.Lock()
 	l := locks[identity]
 	l.deferredClose = make([]*os.File, maxDeferredClosesPerInode)
@@ -148,6 +172,7 @@ func TestExclusiveCreatePreservesOpenError(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
+
 	if locked, err := probe.TryLockContext(ctx, time.Millisecond); locked || !errors.Is(err, fs.ErrExist) {
 		t.Fatalf("TryLockContext at descriptor limit = locked %t, err %v; want fs.ErrExist", locked, err)
 	}
@@ -157,9 +182,11 @@ func TestNoFollowRejectsSymlinkBeforeLocalContention(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target")
 	link := filepath.Join(dir, "link")
+
 	if err := os.WriteFile(target, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
+
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
@@ -180,6 +207,7 @@ func TestNoFollowRejectsSymlinkBeforeLocalContention(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
+
 	if locked, err := probe.TryLockContext(ctx, time.Millisecond); locked || !errors.Is(err, unix.ELOOP) {
 		t.Fatalf("no-follow TryLockContext = locked %t, err %v; want ELOOP", locked, err)
 	}
@@ -189,31 +217,39 @@ func TestTruncatingOpenDoesNotModifyReplacement(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "lock")
 	replacementPath := filepath.Join(dir, "replacement")
+
 	if err := os.WriteFile(path, []byte("original"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+
 	if err := os.WriteFile(replacementPath, []byte("replacement"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	originalOpen := openFcntlFile
+	originalOpen := openFile
 	swapped := false
+
 	var swapErr error
-	openFcntlFile = func(name string, flag int, perm fs.FileMode) (*os.File, error) {
+
+	openFile = func(name string, flag int, perm fs.FileMode) (*os.File, error) {
 		if name == path && !swapped {
 			swapped = true
 			swapErr = os.Rename(replacementPath, path)
 		}
+
 		return originalOpen(name, flag, perm)
 	}
 	probe := New(path, SetFlag(os.O_CREATE|os.O_RDWR|os.O_TRUNC))
 	lockErr := probe.Lock()
-	openFcntlFile = originalOpen
+	openFile = originalOpen
+
 	if swapErr != nil {
 		t.Fatal(swapErr)
 	}
+
 	if lockErr == nil {
 		_ = probe.Unlock()
+
 		t.Fatal("lock unexpectedly accepted a replacement inode")
 	}
 
@@ -221,6 +257,7 @@ func TestTruncatingOpenDoesNotModifyReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	if string(content) != "replacement" {
 		t.Fatalf("replacement contents = %q, want untouched replacement", content)
 	}
@@ -250,6 +287,7 @@ func TestFailedOwnerVerificationKeepsDescriptor(t *testing.T) {
 	if !kept {
 		t.Fatal("failed verification detached the owner's descriptor")
 	}
+
 	if deferred != 0 {
 		t.Fatalf("owner descriptor was deferred %d time(s); want 0", deferred)
 	}
@@ -257,6 +295,7 @@ func TestFailedOwnerVerificationKeepsDescriptor(t *testing.T) {
 	if err := owner.Unlock(); err != nil {
 		t.Fatal(err)
 	}
+
 	if _, err := descriptor.Stat(); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("owner descriptor after Unlock: %v; want os.ErrClosed", err)
 	}
@@ -271,24 +310,31 @@ func (fakeFileInfo) ModTime() time.Time { return time.Time{} }
 func (fakeFileInfo) IsDir() bool        { return false }
 func (fakeFileInfo) Sys() any           { return nil }
 
-const fcntlMismatchedDescriptorProbePathEnv = "GOFRS_FLOCK_TEST_MISMATCHED_DESCRIPTOR_PATH"
-
 func TestMismatchedDescriptorDoesNotCloseAnotherLocalOwnersLock(t *testing.T) {
-	if path := os.Getenv(fcntlMismatchedDescriptorProbePathEnv); path != "" {
+	if args := fcntlHelperArgs(); args != nil {
+		if len(args) != 1 {
+			t.Fatalf("helper arguments = %v; want one path", args)
+		}
+
+		path := args[0]
 		probe := New(path, fileOpts()...)
 		locked, err := probe.TryLock()
 		if err != nil {
 			t.Fatal(err)
 		}
+
 		if locked {
 			_ = probe.Unlock()
+
 			t.Fatal("subprocess acquired a lock protected by another local instance")
 		}
+
 		return
 	}
 
 	dir := t.TempDir()
 	protectedPath := filepath.Join(dir, "protected")
+
 	expectedPath := filepath.Join(dir, "expected")
 	for _, path := range []string{protectedPath, expectedPath} {
 		if err := os.WriteFile(path, nil, 0o600); err != nil {
@@ -306,6 +352,7 @@ func TestMismatchedDescriptorDoesNotCloseAnotherLocalOwnersLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	expectedIdentity, err := inodeKeyFromFileInfo(expectedInfo)
 	if err != nil {
 		t.Fatal(err)
@@ -315,12 +362,14 @@ func TestMismatchedDescriptorDoesNotCloseAnotherLocalOwnersLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	probe := New(expectedPath, fileOpts()...)
 	probe.fh = opened
 
 	if err := probe.openAndVerify(expectedIdentity); err == nil {
 		t.Fatal("mismatched descriptor unexpectedly passed identity verification")
 	}
+
 	if probe.fh != nil {
 		t.Fatal("mismatched descriptor remained on the probing instance")
 	}
@@ -329,6 +378,7 @@ func TestMismatchedDescriptorDoesNotCloseAnotherLocalOwnersLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	protectedIdentity, err := inodeKeyFromFileInfo(protectedInfo)
 	if err != nil {
 		t.Fatal(err)
@@ -345,12 +395,14 @@ func TestMismatchedDescriptorDoesNotCloseAnotherLocalOwnersLock(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMismatchedDescriptorDoesNotCloseAnotherLocalOwnersLock$")
-	cmd.Env = append(os.Environ(), fcntlMismatchedDescriptorProbePathEnv+"="+protectedPath)
+
+	//nolint:gosec // The test binary re-executes itself with fixed arguments.
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMismatchedDescriptorDoesNotCloseAnotherLocalOwnersLock$", "--", fcntlHelperArg, protectedPath)
 	if err := cmd.Run(); err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			t.Fatalf("mismatched-descriptor lock probe timed out: %v", err)
 		}
+
 		t.Fatalf("mismatched-descriptor lock probe: %v", err)
 	}
 
@@ -361,24 +413,31 @@ func TestMismatchedDescriptorDoesNotCloseAnotherLocalOwnersLock(t *testing.T) {
 	mu.Lock()
 	_, remains := locks[protectedIdentity]
 	mu.Unlock()
+
 	if remains {
 		t.Fatal("owner unlock left its deferred descriptor state registered")
 	}
 }
 
-const fcntlTryLockProbePathEnv = "GOFRS_FLOCK_TEST_TRYLOCK_PATH"
-
 func TestFailedTryLockProbeDoesNotBecomeOwnerOrReleaseProcessLock(t *testing.T) {
-	if path := os.Getenv(fcntlTryLockProbePathEnv); path != "" {
+	if args := fcntlHelperArgs(); args != nil {
+		if len(args) != 1 {
+			t.Fatalf("helper arguments = %v; want one path", args)
+		}
+
+		path := args[0]
 		probe := New(path, fileOpts()...)
 		locked, err := probe.TryLock()
 		if err != nil {
 			t.Fatal(err)
 		}
+
 		if locked {
 			_ = probe.Unlock()
+
 			t.Fatal("subprocess acquired a lock held by the parent")
 		}
+
 		return
 	}
 
@@ -409,42 +468,48 @@ func TestFailedTryLockProbeDoesNotBecomeOwnerOrReleaseProcessLock(t *testing.T) 
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFailedTryLockProbeDoesNotBecomeOwnerOrReleaseProcessLock$")
-	cmd.Env = append(os.Environ(), fcntlTryLockProbePathEnv+"="+path)
+
+	//nolint:gosec // The test binary re-executes itself with fixed arguments.
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFailedTryLockProbeDoesNotBecomeOwnerOrReleaseProcessLock$", "--", fcntlHelperArg, path)
 	if err := cmd.Run(); err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			t.Fatalf("external process lock probe timed out: %v", err)
 		}
+
 		t.Fatalf("external process lock probe: %v", err)
 	}
 }
 
-const (
-	fcntlLockHolderPathEnv    = "GOFRS_FLOCK_TEST_HOLDER_PATH"
-	fcntlLockHolderReadyEnv   = "GOFRS_FLOCK_TEST_HOLDER_READY"
-	fcntlLockHolderReleaseEnv = "GOFRS_FLOCK_TEST_HOLDER_RELEASE"
-)
-
 func TestFailedTryLockProbeDoesNotBecomeOwnerAfterKernelContention(t *testing.T) {
-	if path := os.Getenv(fcntlLockHolderPathEnv); path != "" {
+	if args := fcntlHelperArgs(); args != nil {
+		if len(args) != 3 {
+			t.Fatalf("helper arguments = %v; want path, ready, and release paths", args)
+		}
+
+		path, readyPath, releasePath := args[0], args[1], args[2]
+
 		lock := New(path, fileOpts()...)
 		if err := lock.Lock(); err != nil {
 			t.Fatal(err)
 		}
+
 		defer func() { _ = lock.Unlock() }()
 
-		if err := os.WriteFile(os.Getenv(fcntlLockHolderReadyEnv), nil, 0o600); err != nil {
+		if err := os.WriteFile(readyPath, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
 
 		deadline := time.Now().Add(5 * time.Second)
+
 		for {
-			if _, err := os.Stat(os.Getenv(fcntlLockHolderReleaseEnv)); err == nil {
+			if _, err := os.Stat(releasePath); err == nil {
 				return
 			}
+
 			if time.Now().After(deadline) {
 				t.Fatal("timed out waiting for parent to release the lock holder")
 			}
+
 			time.Sleep(time.Millisecond)
 		}
 	}
@@ -456,30 +521,33 @@ func TestFailedTryLockProbeDoesNotBecomeOwnerAfterKernelContention(t *testing.T)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFailedTryLockProbeDoesNotBecomeOwnerAfterKernelContention$")
-	cmd.Env = append(os.Environ(),
-		fcntlLockHolderPathEnv+"="+path,
-		fcntlLockHolderReadyEnv+"="+readyPath,
-		fcntlLockHolderReleaseEnv+"="+releasePath,
-	)
+
+	//nolint:gosec // The test binary re-executes itself with fixed arguments.
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFailedTryLockProbeDoesNotBecomeOwnerAfterKernelContention$", "--", fcntlHelperArg, path, readyPath, releasePath)
 	childDone := make(chan error, 1)
+
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
 	go func() { childDone <- cmd.Wait() }()
 
 	releaseHolder := func() { _ = os.WriteFile(releasePath, nil, 0o600) }
+
 	var childErr error
+
 	joined := false
 	joinChild := func() error {
 		if !joined {
 			childErr = <-childDone
 			joined = true
 		}
+
 		return childErr
 	}
+
 	defer func() {
 		releaseHolder()
+
 		if err := joinChild(); err != nil {
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				t.Errorf("external lock holder timed out: %v", err)
@@ -490,19 +558,23 @@ func TestFailedTryLockProbeDoesNotBecomeOwnerAfterKernelContention(t *testing.T)
 	}()
 
 	deadline := time.Now().Add(5 * time.Second)
+
 	for {
 		if _, err := os.Stat(readyPath); err == nil {
 			break
 		}
+
 		select {
 		case err := <-childDone:
 			childErr, joined = err, true
 			t.Fatalf("external lock holder exited before acquiring the lock: %v", childErr)
 		default:
 		}
+
 		if time.Now().After(deadline) {
 			t.Fatal("external lock holder did not become ready before its deadline")
 		}
+
 		time.Sleep(time.Millisecond)
 	}
 
@@ -515,6 +587,7 @@ func TestFailedTryLockProbeDoesNotBecomeOwnerAfterKernelContention(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	identity, err := inodeKeyFromFileInfo(info)
 	if err != nil {
 		t.Fatal(err)
@@ -530,24 +603,31 @@ func TestFailedTryLockProbeDoesNotBecomeOwnerAfterKernelContention(t *testing.T)
 	}
 
 	releaseHolder()
+
 	if err := joinChild(); err != nil {
 		t.Fatalf("external lock holder: %v", err)
 	}
 }
 
-const fcntlOpenDescriptorProbePathEnv = "GOFRS_FLOCK_TEST_OPEN_DESCRIPTOR_PATH"
-
 func TestFailedTryLockProbeWithOpenDescriptorDoesNotReleaseOwner(t *testing.T) {
-	if path := os.Getenv(fcntlOpenDescriptorProbePathEnv); path != "" {
+	if args := fcntlHelperArgs(); args != nil {
+		if len(args) != 1 {
+			t.Fatalf("helper arguments = %v; want one path", args)
+		}
+
+		path := args[0]
 		probe := New(path, fileOpts()...)
 		locked, err := probe.TryLock()
 		if err != nil {
 			t.Fatal(err)
 		}
+
 		if locked {
 			_ = probe.Unlock()
+
 			t.Fatal("subprocess acquired a lock held by the parent")
 		}
+
 		return
 	}
 
@@ -563,10 +643,12 @@ func TestFailedTryLockProbeWithOpenDescriptorDoesNotReleaseOwner(t *testing.T) {
 	defer func() { _ = owner.Unlock() }()
 
 	probe := New(path, fileOpts()...)
+
 	opened, err := os.OpenFile(path, os.O_RDWR, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	probe.fh = opened
 
 	if locked, err := probe.TryLock(); err != nil || locked {
@@ -580,6 +662,7 @@ func TestFailedTryLockProbeWithOpenDescriptorDoesNotReleaseOwner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	identity, err := inodeKeyFromFileInfo(info)
 	if err != nil {
 		t.Fatal(err)
@@ -597,12 +680,14 @@ func TestFailedTryLockProbeWithOpenDescriptorDoesNotReleaseOwner(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFailedTryLockProbeWithOpenDescriptorDoesNotReleaseOwner$")
-	cmd.Env = append(os.Environ(), fcntlOpenDescriptorProbePathEnv+"="+path)
+
+	//nolint:gosec // The test binary re-executes itself with fixed arguments.
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFailedTryLockProbeWithOpenDescriptorDoesNotReleaseOwner$", "--", fcntlHelperArg, path)
 	if err := cmd.Run(); err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			t.Fatalf("open-descriptor lock probe timed out: %v", err)
 		}
+
 		t.Fatalf("open-descriptor lock probe: %v", err)
 	}
 
@@ -615,20 +700,21 @@ func TestFailedTryLockProbeWithOpenDescriptorDoesNotReleaseOwner(t *testing.T) {
 	}
 }
 
-const fcntlQueuedWaiterTestEnv = "GOFRS_FLOCK_TEST_QUEUED_WAITER"
-
 func TestQueuedFcntlWaiterAcquiresAfterOldOwnerDescriptorCloses(t *testing.T) {
-	if os.Getenv(fcntlQueuedWaiterTestEnv) == "" {
+	if fcntlHelperArgs() == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestQueuedFcntlWaiterAcquiresAfterOldOwnerDescriptorCloses$")
-		cmd.Env = append(os.Environ(), fcntlQueuedWaiterTestEnv+"=1")
+
+		//nolint:gosec // The test binary re-executes itself with fixed arguments.
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestQueuedFcntlWaiterAcquiresAfterOldOwnerDescriptorCloses$", "--", fcntlHelperArg)
 		if output, err := cmd.CombinedOutput(); err != nil {
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				t.Fatalf("queued waiter subprocess timed out: %v\n%s", err, output)
 			}
+
 			t.Fatalf("queued waiter subprocess: %v\n%s", err, output)
 		}
+
 		return
 	}
 
@@ -646,7 +732,9 @@ func TestQueuedFcntlWaiterAcquiresAfterOldOwnerDescriptorCloses(t *testing.T) {
 	queued := make(chan error, 1)
 	ownerDescriptorClosedBeforeWaiter := make(chan bool, 1)
 	original := fcntlSetLock
+
 	var observed sync.Once
+
 	fcntlSetLock = func(fd uintptr, cmd cmdType, lt lockType) error {
 		if cmd == waitLock && lt == writeLock {
 			observed.Do(func() {
@@ -654,43 +742,53 @@ func TestQueuedFcntlWaiterAcquiresAfterOldOwnerDescriptorCloses(t *testing.T) {
 				ownerDescriptorClosedBeforeWaiter <- errors.Is(statErr, os.ErrClosed)
 			})
 		}
+
 		return original(fd, cmd, lt)
 	}
 
 	go func() { queued <- waiter.Lock() }()
 
 	workerJoined := false
+
 	defer func() {
 		if owner.Locked() || owner.RLocked() {
 			_ = owner.Unlock()
 		}
+
 		if workerJoined {
 			if waiter.Locked() || waiter.RLocked() {
 				_ = waiter.Unlock()
 			}
+
 			fcntlSetLock = original
 		}
 	}()
 
 	deadline := time.Now().Add(5 * time.Second)
+
 	for {
 		mu.Lock()
 		identity := inodes[owner]
 		isQueued := len(locks[identity].queue) == 1
 		mu.Unlock()
+
 		if isQueued {
 			break
 		}
+
 		if time.Now().After(deadline) {
 			_ = owner.Unlock()
+
 			select {
 			case err := <-queued:
 				workerJoined = true
+
 				t.Fatalf("second lock request did not enter the local wait queue (worker returned %v)", err)
 			case <-time.After(5 * time.Second):
 				t.Fatal("second lock request did not enter the local wait queue")
 			}
 		}
+
 		time.Sleep(time.Millisecond)
 	}
 
@@ -701,6 +799,7 @@ func TestQueuedFcntlWaiterAcquiresAfterOldOwnerDescriptorCloses(t *testing.T) {
 	select {
 	case err := <-queued:
 		workerJoined = true
+
 		if err != nil {
 			t.Fatalf("queued waiter: %v", err)
 		}
@@ -727,14 +826,17 @@ func TestFailedPendingLockClosesDeferredDescriptorsBeforeWake(t *testing.T) {
 	if err := os.WriteFile(path, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
+
 	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	identity, err := inodeKeyFromFileInfo(info)
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	deferred, err := os.OpenFile(path, os.O_RDWR, 0o600)
 	if err != nil {
 		t.Fatal(err)
@@ -742,6 +844,7 @@ func TestFailedPendingLockClosesDeferredDescriptorsBeforeWake(t *testing.T) {
 
 	pending, next := New(path), New(path)
 	ready := make(chan struct{})
+
 	mu.Lock()
 	locks[identity] = inodeLock{
 		pending:       pending,
@@ -750,6 +853,7 @@ func TestFailedPendingLockClosesDeferredDescriptorsBeforeWake(t *testing.T) {
 	}
 	inodes[pending] = identity
 	inodes[next] = identity
+
 	mu.Unlock()
 	defer func() {
 		mu.Lock()
@@ -766,27 +870,34 @@ func TestFailedPendingLockClosesDeferredDescriptorsBeforeWake(t *testing.T) {
 	if _, err := deferred.Stat(); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("deferred descriptor at waiter wake = %v; want os.ErrClosed", err)
 	}
+
 	select {
 	case <-ready:
 	default:
 		t.Fatal("next waiter was not woken")
 	}
+
 	mu.Lock()
 	gotPending := locks[identity].pending
 	mu.Unlock()
+
 	if gotPending != next {
 		t.Fatalf("pending waiter = %p, want %p", gotPending, next)
 	}
 }
 
-const fcntlPersistentEDEADLKPathEnv = "GOFRS_FLOCK_TEST_PERSISTENT_EDEADLK_PATH"
-
 func TestPersistentFcntlEDEADLKIsBounded(t *testing.T) {
-	if path := os.Getenv(fcntlPersistentEDEADLKPathEnv); path != "" {
+	if args := fcntlHelperArgs(); args != nil {
+		if len(args) != 1 {
+			t.Fatalf("helper arguments = %v; want one path", args)
+		}
+
+		path := args[0]
 		f := New(path, fileOpts()...)
 
 		original := fcntlSetLock
 		calls := 0
+
 		fcntlSetLock = func(uintptr, cmdType, lockType) error {
 			calls++
 			return unix.EDEADLK
@@ -799,20 +910,24 @@ func TestPersistentFcntlEDEADLKIsBounded(t *testing.T) {
 		if calls != maxFcntlDeadlockRetries {
 			t.Errorf("EDEADLK attempts = %d, want bounded %d", calls, maxFcntlDeadlockRetries)
 		}
+
 		if f.Locked() || f.RLocked() {
 			t.Errorf("failed EDEADLK acquisition changed lock state: locked=%t rlocked=%t", f.Locked(), f.RLocked())
 		}
+
 		if f.fh != nil {
 			t.Error("failed EDEADLK acquisition left an open descriptor")
 		}
 
 		fcntlSetLock = original
+
 		if err := f.Lock(); err != nil {
 			t.Fatalf("lock after bounded EDEADLK retries: %v", err)
 		}
 		if err := f.Unlock(); err != nil {
 			t.Fatal(err)
 		}
+
 		return
 	}
 
@@ -823,13 +938,16 @@ func TestPersistentFcntlEDEADLKIsBounded(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestPersistentFcntlEDEADLKIsBounded$")
-	cmd.Env = append(os.Environ(), fcntlPersistentEDEADLKPathEnv+"="+path)
+
+	//nolint:gosec // The test binary re-executes itself with fixed arguments.
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestPersistentFcntlEDEADLKIsBounded$", "--", fcntlHelperArg, path)
+
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			t.Fatalf("persistent EDEADLK subprocess timed out: %v\n%s", err, output)
 		}
+
 		t.Fatalf("persistent EDEADLK subprocess: %v\n%s", err, output)
 	}
 }
@@ -851,36 +969,46 @@ func TestQueuedTruncatingLockDoesNotTouchReplacement(t *testing.T) {
 	}()
 
 	waiter := New(path, SetFlag(os.O_CREATE|os.O_RDWR|os.O_TRUNC))
+
 	done := make(chan error, 1)
 	go func() { done <- waiter.Lock() }()
 
 	deadline := time.Now().Add(5 * time.Second)
+
 	for {
 		mu.Lock()
 		identity := inodes[owner]
 		queued := len(locks[identity].queue) == 1
 		retained := retainedDescriptorCountLocked(identity)
 		mu.Unlock()
+
 		if queued {
 			if retained == 0 {
 				t.Fatal("queued truncating descriptor was not charged to the retention limit")
 			}
+
 			break
 		}
+
 		if time.Now().After(deadline) {
 			_ = owner.Unlock()
+
 			select {
-			case <-done:
+			case err := <-done:
+				_ = err
 			case <-time.After(5 * time.Second):
 			}
+
 			t.Fatal("truncating lock request did not enter the local wait queue")
 		}
+
 		time.Sleep(time.Millisecond)
 	}
 
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
+
 	const replacement = "replacement"
 	if err := os.WriteFile(path, []byte(replacement), 0o600); err != nil {
 		t.Fatal(err)
@@ -905,6 +1033,7 @@ func TestQueuedTruncatingLockDoesNotTouchReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	if string(content) != replacement {
 		t.Fatalf("replacement file content = %q, want %q", content, replacement)
 	}
@@ -926,6 +1055,7 @@ func TestDeferredCloseLimitStopsNewOpens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	identity, err := inodeKeyFromFileInfo(info)
 	if err != nil {
 		t.Fatal(err)
@@ -941,6 +1071,7 @@ func TestDeferredCloseLimitStopsNewOpens(t *testing.T) {
 	if err := probe.openAndVerify(identity); !errors.Is(err, errDeferredCloseLimit) {
 		t.Fatalf("open at deferred-close limit = %v; want %v", err, errDeferredCloseLimit)
 	}
+
 	if probe.fh != nil {
 		t.Fatal("open at deferred-close limit left a descriptor on the probe")
 	}
@@ -968,16 +1099,19 @@ func TestDeferredCloseLimitReservesConcurrentOpens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	identity, err := inodeKeyFromFileInfo(info)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	deferred := make([]*os.File, maxDeferredClosesPerInode-1)
+
 	mu.Lock()
 	l := locks[identity]
 	l.deferredClose = deferred
 	locks[identity] = l
+
 	mu.Unlock()
 	defer func() {
 		mu.Lock()
@@ -991,9 +1125,11 @@ func TestDeferredCloseLimitReservesConcurrentOpens(t *testing.T) {
 	if err := reserveOpenDescriptor(first, identity, true); err != nil {
 		t.Fatalf("first reservation: %v", err)
 	}
+
 	if err := reserveOpenDescriptor(second, identity, true); !errors.Is(err, errDeferredCloseLimit) {
 		t.Fatalf("second reservation = %v; want %v", err, errDeferredCloseLimit)
 	}
+
 	releaseOpenDescriptor(first)
 }
 
@@ -1013,6 +1149,7 @@ func TestTruncatingLockWithReadWriteFlagTruncates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	if info.Size() != 0 {
 		t.Fatalf("lock file size = %d after truncating open; want 0", info.Size())
 	}
@@ -1024,6 +1161,7 @@ func TestUnknownDescriptorIsDeferredUntilNoLocalLock(t *testing.T) {
 		for _, fh := range unknownDeferred {
 			_ = fh.Close()
 		}
+
 		unknownDeferred = nil
 		mu.Unlock()
 	}()
@@ -1043,6 +1181,7 @@ func TestUnknownDescriptorIsDeferredUntilNoLocalLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	identity, err := inodeKeyFromFileInfo(info)
 	if err != nil {
 		t.Fatal(err)
@@ -1058,6 +1197,7 @@ func TestUnknownDescriptorIsDeferredUntilNoLocalLock(t *testing.T) {
 
 	mu.Lock()
 	deferUnknownFhLocked(probe)
+
 	unknownCount := len(unknownDeferred)
 	deferred := len(locks[identity].deferredClose)
 	mu.Unlock()
@@ -1065,9 +1205,11 @@ func TestUnknownDescriptorIsDeferredUntilNoLocalLock(t *testing.T) {
 	if probe.fh != nil {
 		t.Fatal("unknown descriptor remained attached to the probing instance")
 	}
+
 	if unknownCount != 1 {
 		t.Fatalf("unknown deferred descriptors = %d; want 1", unknownCount)
 	}
+
 	if deferred != 0 {
 		t.Fatal("unknown descriptor was attributed to the expected inode's deferred list")
 	}
@@ -1083,6 +1225,7 @@ func TestUnknownDescriptorIsDeferredUntilNoLocalLock(t *testing.T) {
 	mu.Lock()
 	remaining := len(unknownDeferred)
 	mu.Unlock()
+
 	if remaining != 0 {
 		t.Fatalf("unknown deferred descriptors after last local unlock = %d; want 0", remaining)
 	}
@@ -1092,12 +1235,14 @@ func TestExclusiveCreateRespectsDescriptorLimit(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "lock")
 
 	fillers := make([]*Flock, 0, maxDeferredDescriptorsTotal)
+
 	mu.Lock()
 	for i := 0; i < maxDeferredDescriptorsTotal; i++ {
 		f := &Flock{}
 		openReservations[f] = inodeKey{device: 1, inode: uint64(i + 1)}
 		fillers = append(fillers, f)
 	}
+
 	mu.Unlock()
 	defer func() {
 		mu.Lock()
@@ -1132,14 +1277,17 @@ func TestNoFollowRetriesDoNotRetainDescriptors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	identity, err := inodeKeyFromFileInfo(info)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	probe := New(path, SetFlag(os.O_RDWR|unix.O_NOFOLLOW))
+
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
+
 	if locked, err := probe.TryLockContext(ctx, time.Millisecond); locked || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("no-follow TryLockContext = locked %t, err %v; want context.DeadlineExceeded", locked, err)
 	}
@@ -1147,6 +1295,7 @@ func TestNoFollowRetriesDoNotRetainDescriptors(t *testing.T) {
 	mu.Lock()
 	retained := retainedDescriptorCountLocked(identity)
 	mu.Unlock()
+
 	if retained != 0 {
 		t.Fatalf("no-follow retries retained %d descriptors; want 0", retained)
 	}
@@ -1156,9 +1305,11 @@ func TestNoFollowRejectsSymlinkAtDescriptorLimit(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target")
 	link := filepath.Join(dir, "link")
+
 	if err := os.WriteFile(target, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
+
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
@@ -1173,6 +1324,7 @@ func TestNoFollowRejectsSymlinkAtDescriptorLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	identity, err := inodeKeyFromFileInfo(info)
 	if err != nil {
 		t.Fatal(err)
@@ -1184,12 +1336,15 @@ func TestNoFollowRejectsSymlinkAtDescriptorLimit(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+
 		fillers = append(fillers, fh)
 	}
+
 	mu.Lock()
 	l := locks[identity]
 	l.deferredClose = append(l.deferredClose, fillers...)
 	locks[identity] = l
+
 	mu.Unlock()
 	defer func() {
 		mu.Lock()
@@ -1197,6 +1352,7 @@ func TestNoFollowRejectsSymlinkAtDescriptorLimit(t *testing.T) {
 		l.deferredClose = nil
 		locks[identity] = l
 		mu.Unlock()
+
 		for _, fh := range fillers {
 			_ = fh.Close()
 		}
@@ -1221,6 +1377,7 @@ func TestQueuedFcntlWaitersDoNotBlockQueueHead(t *testing.T) {
 
 	head := New(path, fileOpts()...)
 	headDone := make(chan error, 1)
+
 	go func() {
 		if err := head.Lock(); err != nil {
 			headDone <- err
@@ -1230,22 +1387,28 @@ func TestQueuedFcntlWaitersDoNotBlockQueueHead(t *testing.T) {
 	}()
 
 	deadline := time.Now().Add(5 * time.Second)
+
 	for {
 		mu.Lock()
 		identity := inodes[owner]
 		queued := len(locks[identity].queue) == 1
 		mu.Unlock()
+
 		if queued {
 			break
 		}
+
 		if time.Now().After(deadline) {
 			_ = owner.Unlock()
+
 			t.Fatal("head waiter did not enter the queue")
 		}
+
 		time.Sleep(time.Millisecond)
 	}
 
 	const laterWaiters = maxDeferredClosesPerInode
+
 	laterErrs := make(chan error, laterWaiters)
 	for i := 0; i < laterWaiters; i++ {
 		waiter := New(path, SetFlag(os.O_CREATE|os.O_RDWR|os.O_TRUNC))
@@ -1259,18 +1422,23 @@ func TestQueuedFcntlWaitersDoNotBlockQueueHead(t *testing.T) {
 	}
 
 	deadline = time.Now().Add(5 * time.Second)
+
 	for {
 		mu.Lock()
 		identity := inodes[owner]
 		queued := len(locks[identity].queue)
 		mu.Unlock()
+
 		if queued >= 1+laterWaiters-1 {
 			break
 		}
+
 		if time.Now().After(deadline) {
 			_ = owner.Unlock()
+
 			t.Fatalf("later waiters queued = %d; want %d", queued, laterWaiters)
 		}
+
 		time.Sleep(time.Millisecond)
 	}
 
@@ -1302,6 +1470,7 @@ func TestQueuedFcntlWaitersDoNotBlockQueueHead(t *testing.T) {
 func TestMismatchedDescriptorOverflowStaysWithActualInode(t *testing.T) {
 	dir := t.TempDir()
 	actualPath := filepath.Join(dir, "actual")
+
 	expectedPath := filepath.Join(dir, "expected")
 	for _, path := range []string{actualPath, expectedPath} {
 		if err := os.WriteFile(path, []byte("data"), 0o600); err != nil {
@@ -1319,14 +1488,17 @@ func TestMismatchedDescriptorOverflowStaysWithActualInode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	actualIdentity, err := inodeKeyFromFileInfo(actualInfo)
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	expectedInfo, err := os.Stat(expectedPath)
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	expectedIdentity, err := inodeKeyFromFileInfo(expectedInfo)
 	if err != nil {
 		t.Fatal(err)
@@ -1338,17 +1510,21 @@ func TestMismatchedDescriptorOverflowStaysWithActualInode(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+
 		fillers = append(fillers, fh)
 	}
+
 	mu.Lock()
 	l := locks[actualIdentity]
 	l.deferredClose = append(l.deferredClose, fillers...)
 	locks[actualIdentity] = l
+
 	mu.Unlock()
 	defer func() {
 		mu.Lock()
 		delete(locks, actualIdentity)
 		mu.Unlock()
+
 		for _, fh := range fillers {
 			_ = fh.Close()
 		}
@@ -1360,6 +1536,7 @@ func TestMismatchedDescriptorOverflowStaysWithActualInode(t *testing.T) {
 	}
 
 	probe := New(expectedPath, fileOpts()...)
+
 	probe.fh = descriptor
 	if err := probe.openAndVerify(expectedIdentity); err == nil {
 		t.Fatal("mismatched descriptor unexpectedly passed identity verification")
@@ -1369,6 +1546,7 @@ func TestMismatchedDescriptorOverflowStaysWithActualInode(t *testing.T) {
 	overflow := len(locks[actualIdentity].overflowClose)
 	unknown := len(unknownDeferred)
 	mu.Unlock()
+
 	if overflow != 1 || unknown != 0 {
 		t.Fatalf("overflow=%d unknown=%d; want overflow=1 unknown=0", overflow, unknown)
 	}
@@ -1376,6 +1554,7 @@ func TestMismatchedDescriptorOverflowStaysWithActualInode(t *testing.T) {
 	if err := owner.Unlock(); err != nil {
 		t.Fatal(err)
 	}
+
 	if _, err := descriptor.Stat(); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("overflow descriptor after inode unlock: %v; want os.ErrClosed", err)
 	}

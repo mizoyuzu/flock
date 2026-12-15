@@ -102,7 +102,6 @@ var (
 	// attached to a queued Flock. Keeping the reservation until handoff makes
 	// the deferred-close limit safe under concurrent opens.
 	openReservations = map[*Flock]inodeKey{}
-	openFcntlFile    = os.OpenFile
 	// unknownDeferred holds descriptors whose inode identity could not be
 	// determined. They are closed only when no local fcntl lock remains.
 	unknownDeferred []*os.File
@@ -111,15 +110,15 @@ var (
 // inodeKeyFromFileInfo returns the device and inode identity of a file.
 func inodeKeyFromFileInfo(info os.FileInfo) (inodeKey, error) {
 	if info == nil {
-		return inodeKey{}, errors.New("file information is unavailable")
+		return inodeKey{}, errFileInfoUnavailable
 	}
 
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
-		return inodeKey{}, errors.New("file information has no syscall.Stat_t identity")
+		return inodeKey{}, errFileInfoNoStatT
 	}
 
-	return inodeKey{device: uint64(stat.Dev), inode: uint64(stat.Ino)}, nil
+	return inodeKey{device: stat.Dev, inode: stat.Ino}, nil
 }
 
 // Lock is a blocking call to try and take an exclusive file lock.
@@ -213,6 +212,7 @@ func (f *Flock) doLock(cmd cmdType, lt lockType, blocking bool) (bool, error) {
 		inodes[f] = identity
 		locks[identity] = l
 		mu.Unlock()
+
 		return f.acquirePendingLock(identity, cmd, lt)
 
 	case !blocking:
@@ -222,15 +222,18 @@ func (f *Flock) doLock(cmd cmdType, lt lockType, blocking bool) (bool, error) {
 			// would release the owner's record lock, so defer the close until
 			// the owner unlocks.
 			releaseOpenDescriptorLocked(f)
+
 			if retainedDescriptorCountLocked(identity) >= maxDeferredClosesPerInode {
 				unknownDeferred = append(unknownDeferred, f.fh)
 			} else {
 				l.deferredClose = append(l.deferredClose, f.fh)
 			}
+
 			f.fh = nil
 			locks[identity] = l
 		}
 		mu.Unlock()
+
 		return false, nil
 
 	default:
@@ -250,6 +253,7 @@ func (f *Flock) doLock(cmd cmdType, lt lockType, blocking bool) (bool, error) {
 		mu.Unlock()
 
 		<-wait
+
 		return f.doLock(cmd, lt, blocking)
 	}
 }
@@ -275,8 +279,10 @@ func (f *Flock) resolveIdentity() (inodeKey, error) {
 			mu.Lock()
 			deferUnknownFhLocked(f)
 			mu.Unlock()
+
 			return inodeKey{}, err
 		}
+
 		return inodeKeyFromFileInfo(info)
 	}
 
@@ -288,16 +294,19 @@ func (f *Flock) resolveIdentity() (inodeKey, error) {
 			if err := reserveOpenDescriptor(f, inodeKey{}, false); err != nil {
 				return inodeKey{}, &fs.PathError{Op: "open", Path: f.Path(), Err: err}
 			}
-			if err := f.setFhWithFlag(f.flag); err != nil {
+
+			if err := f.setFh(f.flag); err != nil {
 				releaseOpenDescriptor(f)
 				return inodeKey{}, err
 			}
+
 			return f.finishOpenResolve(inodeKey{}, false, false, true)
 		}
 
-		if err := f.setFhWithFlag(f.flag); err != nil {
+		if err := f.setFh(f.flag); err != nil {
 			return inodeKey{}, err
 		}
+
 		return f.finishOpenResolve(inodeKey{}, false, false, false)
 	}
 
@@ -315,16 +324,19 @@ func (f *Flock) resolveIdentity() (inodeKey, error) {
 			linfo, lstatErr := os.Lstat(f.Path())
 			if lstatErr == nil && linfo.Mode()&os.ModeSymlink != 0 {
 				// Let open(2) return ELOOP without taking a reservation.
-				if err := f.setFhWithFlag(f.flag); err != nil {
+				if err := f.setFh(f.flag); err != nil {
 					return inodeKey{}, err
 				}
+
 				return f.finishOpenResolve(inodeKey{}, false, false, false)
 			}
+
 			if lstatErr != nil && !errors.Is(lstatErr, os.ErrNotExist) {
 				// Let open(2) report the path error without charging an inode.
-				if err := f.setFhWithFlag(f.flag); err != nil {
+				if err := f.setFh(f.flag); err != nil {
 					return inodeKey{}, err
 				}
+
 				return f.finishOpenResolve(inodeKey{}, false, false, false)
 			}
 		}
@@ -349,9 +361,10 @@ func (f *Flock) resolveIdentity() (inodeKey, error) {
 		// A dangling symlink returns ENOENT from Stat but must still be
 		// rejected by O_NOFOLLOW before local contention is considered.
 		if linfo, lstatErr := os.Lstat(f.Path()); lstatErr == nil && linfo.Mode()&os.ModeSymlink != 0 {
-			if err := f.setFhWithFlag(f.flag); err != nil {
+			if err := f.setFh(f.flag); err != nil {
 				return inodeKey{}, err
 			}
+
 			return f.finishOpenResolve(inodeKey{}, false, false, false)
 		}
 	}
@@ -370,7 +383,7 @@ func (f *Flock) openAndResolve(identity inodeKey, identityKnown bool, openFlag i
 		return inodeKey{}, &fs.PathError{Op: "open", Path: f.Path(), Err: err}
 	}
 
-	if err := f.setFhWithFlag(openFlag); err != nil {
+	if err := f.setFh(openFlag); err != nil {
 		releaseOpenDescriptor(f)
 		return inodeKey{}, err
 	}
@@ -387,6 +400,7 @@ func (f *Flock) finishOpenResolve(identity inodeKey, identityKnown, truncateRegu
 		mu.Lock()
 		deferUnknownFhLocked(f)
 		mu.Unlock()
+
 		return inodeKey{}, err
 	}
 
@@ -395,6 +409,7 @@ func (f *Flock) finishOpenResolve(identity inodeKey, identityKnown, truncateRegu
 		mu.Lock()
 		deferUnknownFhLocked(f)
 		mu.Unlock()
+
 		return inodeKey{}, err
 	}
 
@@ -402,10 +417,11 @@ func (f *Flock) finishOpenResolve(identity inodeKey, identityKnown, truncateRegu
 		mu.Lock()
 		discardOrDeferFhLocked(f, openedIdentity)
 		mu.Unlock()
+
 		return inodeKey{}, &fs.PathError{
 			Op:   "open",
 			Path: f.Path(),
-			Err:  errors.New("inode for file changed while opening lock"),
+			Err:  errInodeChangedWhileOpening,
 		}
 	}
 
@@ -419,10 +435,12 @@ func (f *Flock) finishOpenResolve(identity inodeKey, identityKnown, truncateRegu
 			// separately verified writable descriptor.
 			truncateErr = f.truncateReadOnlyRegular(openedIdentity)
 		}
+
 		if truncateErr != nil {
 			mu.Lock()
 			discardOrDeferFhLocked(f, openedIdentity)
 			mu.Unlock()
+
 			return inodeKey{}, truncateErr
 		}
 	}
@@ -436,10 +454,13 @@ func (f *Flock) finishOpenResolve(identity inodeKey, identityKnown, truncateRegu
 			if hasLocalUseLocked(openedIdentity) {
 				discardOrDeferFhLocked(f, openedIdentity)
 				mu.Unlock()
+
 				return openedIdentity, nil
 			}
+
 			f.resetFh()
 			mu.Unlock()
+
 			return inodeKey{}, &fs.PathError{Op: "open", Path: f.Path(), Err: err}
 		}
 	} else if !updateOpenReservationLocked(f, openedIdentity) {
@@ -462,7 +483,7 @@ func (f *Flock) truncateReadOnlyRegular(identity inodeKey) error {
 		flag |= unix.O_NOFOLLOW
 	}
 
-	tfh, err := openFcntlFile(f.Path(), flag, f.perm)
+	tfh, err := openFile(f.Path(), flag, f.perm)
 	if err != nil {
 		return err
 	}
@@ -478,12 +499,14 @@ func (f *Flock) truncateReadOnlyRegular(identity inodeKey) error {
 		closeOrDeferOpenFile(tfh, identity)
 		return err
 	}
+
 	if openedIdentity != identity {
 		closeOrDeferOpenFile(tfh, openedIdentity)
+
 		return &fs.PathError{
 			Op:   "open",
 			Path: f.Path(),
-			Err:  errors.New("inode for file changed while truncating lock"),
+			Err:  errInodeChangedWhileTruncating,
 		}
 	}
 
@@ -514,22 +537,13 @@ func closeOrDeferOpenFile(fh *os.File, identity inodeKey) {
 		} else {
 			l.deferredClose = append(l.deferredClose, fh)
 		}
+
 		locks[identity] = l
+
 		return
 	}
 
 	_ = fh.Close()
-}
-
-// setFhWithFlag opens a descriptor through the fcntl backend's testable open
-// boundary and attaches it to f.
-func (f *Flock) setFhWithFlag(flag int) error {
-	fh, err := openFcntlFile(f.path, flag, f.perm)
-	if err != nil {
-		return err
-	}
-	f.fh = fh
-	return nil
 }
 
 // openAndVerify opens the lock file when necessary and verifies that the
@@ -557,23 +571,26 @@ func (f *Flock) openAndVerify(identity inodeKey) error {
 			releaseOpenDescriptor(f)
 			return err
 		}
+
 		if pathIdentity != identity {
 			releaseOpenDescriptor(f)
+
 			return &fs.PathError{
 				Op:   "open",
 				Path: f.Path(),
-				Err:  errors.New("inode for file changed while waiting for lock"),
+				Err:  errInodeChangedWhileWaiting,
 			}
 		}
 
 		// A caller's flags can make open(2) block, so it must not hold the
 		// process-wide mutex. In particular, a read-only open of a named FIFO
 		// waits for a writer.
-		openedFh, err := openFcntlFile(f.Path(), f.flag&^(os.O_CREATE|os.O_TRUNC), f.perm)
+		openedFh, err := openFile(f.Path(), f.flag&^(os.O_CREATE|os.O_TRUNC), f.perm)
 		if err != nil {
 			releaseOpenDescriptor(f)
 			return err
 		}
+
 		f.fh = openedFh
 	}
 
@@ -592,6 +609,7 @@ func (f *Flock) openAndVerify(identity inodeKey) error {
 			deferUnknownFhLocked(f)
 		}
 		mu.Unlock()
+
 		return err
 	}
 
@@ -605,16 +623,19 @@ func (f *Flock) openAndVerify(identity inodeKey) error {
 			deferUnknownFhLocked(f)
 		}
 		mu.Unlock()
+
 		return err
 	}
+
 	if openedIdentity != identity {
 		mu.Lock()
 		discardOrDeferFhLocked(f, openedIdentity)
 		mu.Unlock()
+
 		return &fs.PathError{
 			Op:   "open",
 			Path: f.Path(),
-			Err:  errors.New("inode for file changed while opening lock"),
+			Err:  errInodeChangedWhileOpening,
 		}
 	}
 
@@ -623,6 +644,7 @@ func (f *Flock) openAndVerify(identity inodeKey) error {
 		if !updateOpenReservationLocked(f, openedIdentity) {
 			deferUnknownFhLocked(f)
 			mu.Unlock()
+
 			return &fs.PathError{Op: "open", Path: f.Path(), Err: errDeferredCloseLimit}
 		}
 		mu.Unlock()
@@ -643,7 +665,15 @@ const maxDeferredDescriptorsTotal = 256
 
 // errDeferredCloseLimit reports that a new descriptor was not opened because
 // too many descriptors already await a safe close for a locally locked inode.
-var errDeferredCloseLimit = errors.New("too many descriptors pending close for a locally locked inode")
+var (
+	errDeferredCloseLimit = errors.New("too many descriptors pending close for a locally locked inode")
+
+	errFileInfoUnavailable         = errors.New("file information is unavailable")
+	errFileInfoNoStatT             = errors.New("file information has no syscall.Stat_t identity")
+	errInodeChangedWhileOpening    = errors.New("inode for file changed while opening lock")
+	errInodeChangedWhileTruncating = errors.New("inode for file changed while truncating lock")
+	errInodeChangedWhileWaiting    = errors.New("inode for file changed while waiting for lock")
+)
 
 // deferredCloseLimitReached reports whether identity has a local owner or
 // waiter and already retains the maximum number of deferred descriptors.
@@ -663,6 +693,7 @@ func retainedDescriptorCountLocked(identity inodeKey) int {
 			count++
 		}
 	}
+
 	return count
 }
 
@@ -671,6 +702,7 @@ func retainedDescriptorTotalLocked() int {
 	for _, l := range locks {
 		count += len(l.deferredClose) + len(l.overflowClose)
 	}
+
 	return count
 }
 
@@ -683,17 +715,21 @@ func reserveOpenDescriptorLocked(f *Flock, identity inodeKey, identityKnown bool
 	if _, reserved := openReservations[f]; reserved {
 		return nil
 	}
+
 	if retainedDescriptorTotalLocked() >= maxDeferredDescriptorsTotal ||
 		(identityKnown && deferredCloseLimitReached(identity)) {
 		return errDeferredCloseLimit
 	}
+
 	openReservations[f] = identity
+
 	return nil
 }
 
 func reserveOpenDescriptor(f *Flock, identity inodeKey, identityKnown bool) error {
 	mu.Lock()
 	defer mu.Unlock()
+
 	return reserveOpenDescriptorLocked(f, identity, identityKnown)
 }
 
@@ -713,11 +749,15 @@ func updateOpenReservationLocked(f *Flock, identity inodeKey) bool {
 	if _, reserved := openReservations[f]; !reserved {
 		return true
 	}
+
 	delete(openReservations, f)
+
 	if retainedDescriptorCountLocked(identity) >= maxDeferredClosesPerInode {
 		return false
 	}
+
 	openReservations[f] = identity
+
 	return true
 }
 
@@ -733,6 +773,7 @@ func deferUnknownFhLocked(f *Flock) {
 	releaseOpenDescriptorLocked(f)
 	unknownDeferred = append(unknownDeferred, f.fh)
 	f.fh = nil
+
 	closeUnknownDeferredFhLocked()
 }
 
@@ -747,6 +788,7 @@ func closeUnknownDeferredFhLocked() {
 	for _, fh := range unknownDeferred {
 		_ = fh.Close()
 	}
+
 	unknownDeferred = nil
 }
 
@@ -761,6 +803,7 @@ func discardOrDeferFhLocked(f *Flock, identity inodeKey) {
 	}
 
 	releaseOpenDescriptorLocked(f)
+
 	l := locks[identity]
 
 	// The owner's descriptor carries the record lock that Unlock must release.
@@ -779,8 +822,10 @@ func discardOrDeferFhLocked(f *Flock, identity inodeKey) {
 		} else {
 			l.deferredClose = append(l.deferredClose, f.fh)
 		}
+
 		locks[identity] = l
 		f.fh = nil
+
 		return
 	}
 
@@ -794,6 +839,7 @@ func closeDeferredFhLocked(l *inodeLock) {
 	for _, fh := range l.deferredClose {
 		_ = fh.Close()
 	}
+
 	l.deferredClose = nil
 }
 
@@ -805,18 +851,22 @@ func closeDeferredFhLocked(l *inodeLock) {
 // The caller holds mu.
 func closeInodeDeferredLocked(identity inodeKey, l inodeLock) inodeLock {
 	closeDeferredFhLocked(&l)
+
 	for _, fh := range l.overflowClose {
 		_ = fh.Close()
 	}
+
 	l.overflowClose = nil
 
 	if l.owner == nil && l.pending == nil && len(l.queue) == 0 {
 		delete(locks, identity)
 		closeUnknownDeferredFhLocked()
+
 		return l
 	}
 
 	locks[identity] = l
+
 	return l
 }
 
@@ -848,6 +898,7 @@ func (f *Flock) acquirePendingLock(identity inodeKey, cmd cmdType, lt lockType) 
 	if err := f.openAndVerify(identity); err != nil {
 		f.resetFh()
 		f.finishPendingLock(identity, false)
+
 		return false, err
 	}
 
@@ -886,6 +937,7 @@ func (f *Flock) finishPendingLock(identity inodeKey, acquired bool) {
 		mu.Unlock()
 		return
 	}
+
 	l.pending = nil
 
 	if acquired {
@@ -893,6 +945,7 @@ func (f *Flock) finishPendingLock(identity inodeKey, acquired bool) {
 		inodes[f] = identity
 		locks[identity] = l
 		mu.Unlock()
+
 		return
 	}
 
@@ -910,6 +963,7 @@ func (f *Flock) finishPendingLock(identity inodeKey, acquired bool) {
 		locks[identity] = l
 		mu.Unlock()
 		close(next.ready)
+
 		return
 	}
 
@@ -967,7 +1021,6 @@ func setlkwWithDeadlockRetry(fd uintptr, cmd cmdType, lt lockType) error {
 	// when using, for example, the flock implementation of this package).
 	// If the other process is *not* blocked on some other lock that we are
 	// holding, then it will eventually release the requested lock.
-
 	nextSleep := 1 * time.Millisecond
 
 	const maxSleep = 500 * time.Millisecond
@@ -1048,6 +1101,7 @@ func (f *Flock) doUnlock() (err error) {
 	}
 
 	l.owner = nil
+
 	delete(inodes, f)
 
 	l = closeInodeDeferredLocked(identity, l)
@@ -1060,6 +1114,7 @@ func (f *Flock) doUnlock() (err error) {
 		locks[identity] = l
 		mu.Unlock()
 		close(next.ready)
+
 		return nil
 	}
 

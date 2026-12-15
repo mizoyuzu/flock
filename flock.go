@@ -179,9 +179,12 @@ func tryCtx(ctx context.Context, fn func() (bool, error), retryDelay time.Durati
 	}
 }
 
+// openFile is overridable so backends can observe descriptor opens in tests.
+var openFile = os.OpenFile
+
 func (f *Flock) setFh(flag int) error {
 	// open a new os.File instance
-	fh, err := os.OpenFile(f.path, flag, f.perm)
+	fh, err := openFile(f.path, flag, f.perm)
 	if err != nil {
 		return err
 	}
